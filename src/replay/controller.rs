@@ -1,6 +1,7 @@
 //! replay 的运行入口。
 //! 负责按日期拆分回放窗口，组装 reader、模拟时钟和 coordinator，并驱动定时 tick。
 //! 安全释放的事件会交给 `ReplayHandler`，运行结束后汇总为 `ReplayRunReport`。
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -316,7 +317,11 @@ pub struct ReplayRunReport {
 
 #[async_trait]
 pub trait ReplayHandler: Send {
-    async fn on_day_start(&mut self, _day: &str) -> anyhow::Result<()> {
+    async fn on_day_start(
+        &mut self,
+        _day: &str,
+        _previous_closes: HashMap<String, i64>,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
 
@@ -583,8 +588,15 @@ impl ReplayController {
             });
         }
 
+        let previous_closes = crate::db::queries::bond_reference_query::query_previous_closes(
+            &self.db_config,
+            &daily_window.day,
+            &self.replay_task_config.replay_codes,
+        )
+        .await
+        .map_err(ReplayControllerError::Handler)?;
         handler
-            .on_day_start(&daily_window.day)
+            .on_day_start(&daily_window.day, previous_closes)
             .await
             .map_err(ReplayControllerError::Handler)?;
 

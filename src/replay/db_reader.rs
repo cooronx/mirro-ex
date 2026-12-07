@@ -376,6 +376,7 @@ mod tests {
             database: "db".to_string(),
             pool_size: 1,
             tables: DbTableConfig {
+                l1_snapshot: None,
                 sh_order: "sh_table".to_string(),
                 sz_order: "sz_table".to_string(),
                 transaction: "tx_table".to_string(),

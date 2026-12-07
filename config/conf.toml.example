@@ -11,6 +11,9 @@ pool_size = 5
 sh_order = "SHOrder"
 sz_order = "SZOrder"
 transaction = "Transaction"
+# 历史深市可转债的前收盘价来源，需包含 symbol/date/last_close/EventDate 字段。
+# cquote 模式默认使用 L1_report_distributed；本地源回放历史转债时需显式设置。
+# l1_snapshot = "L1_report_distributed"
 
 [db.schema]
 # cquote 模式自动跳过 ClickHouse 建表，SQLite 交易库仍正常初始化

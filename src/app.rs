@@ -85,8 +85,12 @@ fn validate_event_timestamp(timestamp_ms: i64, watermark_ms: Option<i64>) -> Res
 
 #[async_trait]
 impl ReplayHandler for OrderBookSnapshotHandler {
-    async fn on_day_start(&mut self, day: &str) -> anyhow::Result<()> {
-        self.workers.start_day(day).await?;
+    async fn on_day_start(
+        &mut self,
+        day: &str,
+        previous_closes: HashMap<String, i64>,
+    ) -> anyhow::Result<()> {
+        self.workers.start_day(day, previous_closes).await?;
         info!(day = %day, "reset order books for replay day");
         Ok(())
     }

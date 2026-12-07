@@ -134,6 +134,16 @@ cargo test reads_cquote_orders_and_transactions -- --ignored
 测试默认读取 `2026-05-12` 的 `600410.XSHG`、`000651.XSHE` 在 09:30–09:31 的数据；
 可用环境变量 `CQUOTE_TEST_DAY=YYYY-MM-DD` 指定这两个标的均有数据的交易日。
 
+### 逐事件导出挂单簿
+
+2021-01-01 至 2022-07-31 的深市可转债（123/127/128 开头）非上市首日回放，
+会使用当日前收盘价建立开盘有效竞价范围，再随成交价更新参考价。
+超范围订单暂存，不进入可见档位；进入范围后激活，暂存期间的撤单和成交引用仍处理。
+已经激活的订单保留在可见簿中，不因参考价变化而反复移出。
+cquote 默认从 `L1_report_distributed` 读取前收盘价；可通过 `[db.tables] l1_snapshot`
+指定兼容表。缺失前收盘价时回放报错，不会退回无价格范围的合成。
+本次历史规则适配不覆盖上市首日发行价规则，也不能替代 2022-08-01 起的新规则实现。
+
 ### 下载样例数据
 
 Mirro-Ex 的可运行样例数据放在 Hugging Face 数据集 [cooronxon/AShareTickData](https://huggingface.co/datasets/cooronxon/AShareTickData/tree/main)。

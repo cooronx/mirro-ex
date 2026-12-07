@@ -30,6 +30,7 @@ type WorkerReply = oneshot::Sender<Result<WorkerThreadResult>>;
 enum WorkerCommand {
     StartDay {
         day: String,
+        previous_closes: HashMap<String, i64>,
         reply: WorkerReply,
     },
     Events {
@@ -122,13 +123,15 @@ struct WorkerState {
     trading_store: Option<TradingStore>,
     current_day: Option<String>,
     codes: HashMap<String, CodeState>,
+    previous_closes: HashMap<String, i64>,
 }
 
 impl WorkerState {
-    fn start_day(&mut self, day: String) -> Result<()> {
+    fn start_day(&mut self, day: String, previous_closes: HashMap<String, i64>) -> Result<()> {
         let _ = self.close_day()?;
         self.current_day = Some(day);
         self.codes.clear();
+        self.previous_closes = previous_closes;
         Ok(())
     }
 
@@ -165,10 +168,21 @@ impl WorkerState {
         };
         let is_call_auction = is_call_auction_time(timestamp_ms);
         let has_unsettled_holdings = {
-            let state = self
-                .codes
-                .entry(code.clone())
-                .or_insert_with(CodeState::new);
+            if !self.codes.contains_key(&code) {
+                let mut state = CodeState::new();
+                if self
+                    .current_day
+                    .as_deref()
+                    .is_some_and(crate::matcher::order_book::legacy_bond_day)
+                    && crate::matcher::order_book::is_sz_convertible(&code)
+                {
+                    let previous_close = *self.previous_closes.get(&code)
+                        .with_context(|| format!("missing previous close for legacy bond {code}; configure db.tables.l1_snapshot"))?;
+                    state.book = OrderBook::with_legacy_bond_reference(previous_close)?;
+                }
+                self.codes.insert(code.clone(), state);
+            }
+            let state = self.codes.get_mut(&code).expect("code state exists");
             state.last_event_timestamp = Some(timestamp_ms);
 
             match event {
@@ -481,15 +495,22 @@ impl OrderBookWorkerPool {
                 trading_store: trading_store.clone(),
                 current_day: None,
                 codes: HashMap::new(),
+                previous_closes: HashMap::new(),
             };
             let worker_thread = thread::Builder::new()
                 .name(format!("orderbook-worker-{worker_id}"))
                 .spawn(move || {
                     while let Ok(command) = receiver.recv() {
                         match command {
-                            WorkerCommand::StartDay { day, reply } => {
+                            WorkerCommand::StartDay {
+                                day,
+                                previous_closes,
+                                reply,
+                            } => {
                                 let _ = reply.send(
-                                    state.start_day(day).map(|_| WorkerThreadResult::default()),
+                                    state
+                                        .start_day(day, previous_closes)
+                                        .map(|_| WorkerThreadResult::default()),
                                 );
                             }
                             WorkerCommand::Events { events, reply } => {
@@ -523,9 +544,10 @@ impl OrderBookWorkerPool {
         })
     }
 
-    pub async fn start_day(&self, day: &str) -> Result<()> {
+    pub async fn start_day(&self, day: &str, previous_closes: HashMap<String, i64>) -> Result<()> {
         self.broadcast(|reply| WorkerCommand::StartDay {
             day: day.to_string(),
+            previous_closes: previous_closes.clone(),
             reply,
         })
         .await
@@ -797,6 +819,7 @@ mod tests {
             trading_store: None,
             current_day: Some("2026-05-12".to_string()),
             codes: HashMap::new(),
+            previous_closes: HashMap::new(),
         };
         let order = L2Order {
             market: Market::XSHE,

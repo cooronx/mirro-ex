@@ -5,6 +5,17 @@ use tracing::warn;
 
 use crate::common::{L2Order, L2Transaction, Market, OrderDirection, OrderType};
 
+pub fn legacy_bond_day(day: &str) -> bool {
+    ("2021-01-01".."2022-08-01").contains(&day)
+}
+
+pub fn is_sz_convertible(code: &str) -> bool {
+    code.ends_with(".XSHE")
+        && ["123", "127", "128"]
+            .iter()
+            .any(|prefix| code.starts_with(prefix))
+}
+
 type OrderId = i64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +67,8 @@ pub enum OrderBookError {
     InvalidTransactionVolume(i64),
     #[error("duplicate order id in book: {0}")]
     DuplicateOrderId(OrderId),
+    #[error("missing or invalid bond previous close: {0}")]
+    InvalidReferencePrice(i64),
 }
 
 pub type Result<T> = std::result::Result<T, OrderBookError>;
@@ -69,11 +82,58 @@ pub struct OrderBook {
     pending_cancels: HashMap<OrderId, i64>,
     pending_reductions: HashMap<OrderId, i64>,
     last_trade_price: Option<i64>,
+    legacy_bond_reference: Option<i64>,
+    parked_orders: HashMap<OrderId, L2Order>,
 }
 
 impl OrderBook {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_legacy_bond_reference(previous_close: i64) -> Result<Self> {
+        if previous_close <= 0 {
+            return Err(OrderBookError::InvalidReferencePrice(previous_close));
+        }
+        Ok(Self {
+            legacy_bond_reference: Some(previous_close),
+            ..Self::default()
+        })
+    }
+
+    fn within_legacy_range(&self, price: i64) -> bool {
+        let Some(reference) = self.legacy_bond_reference else {
+            return true;
+        };
+        let reference = i128::from(reference);
+        // Shenzhen bond tick is 0.001 yuan (10 in scaled integer prices).
+        let lower = (reference * 9 + 50) / 100 * 10;
+        let upper = (reference * 11 + 50) / 100 * 10;
+        (lower..=upper).contains(&i128::from(price))
+    }
+
+    fn activate_parked_orders(&mut self) -> Result<()> {
+        // ponytail: scan parked orders only on reference changes; index by price if this becomes a bottleneck.
+        let ids = self
+            .parked_orders
+            .iter()
+            .filter_map(|(&id, order)| self.within_legacy_range(order.price).then_some(id))
+            .collect::<Vec<_>>();
+        for id in ids {
+            let order = self.parked_orders.remove(&id).expect("parked order exists");
+            self.insert_visible_order(order)?;
+        }
+        Ok(())
+    }
+
+    fn reduce_parked_order(&mut self, id: OrderId, qty: i64) -> Option<i64> {
+        let order = self.parked_orders.get_mut(&id)?;
+        let reduced = order.volume.min(qty);
+        order.volume -= reduced;
+        if order.volume <= 0 {
+            self.parked_orders.remove(&id);
+        }
+        Some(reduced)
     }
 
     pub fn apply_order(&mut self, order: L2Order) -> Result<()> {
@@ -110,10 +170,10 @@ impl OrderBook {
                 "B" | "S" | "N" => {
                     self.record_trade_price(transaction.price);
                     if transaction.buy_number > 0 {
-                        self.reduce_visible_order(transaction.buy_number, transaction.volume);
+                        self.reduce_known_order(transaction.buy_number, transaction.volume);
                     }
                     if transaction.sell_number > 0 {
-                        self.reduce_visible_order(transaction.sell_number, transaction.volume);
+                        self.reduce_known_order(transaction.sell_number, transaction.volume);
                     }
                 }
                 _ => {
@@ -127,6 +187,13 @@ impl OrderBook {
                     self.cancel_transaction_orders(&transaction);
                 }
                 "F" => {
+                    if self.legacy_bond_reference.is_some()
+                        && transaction.price > 0
+                        && self.legacy_bond_reference != Some(transaction.price)
+                    {
+                        self.legacy_bond_reference = Some(transaction.price);
+                        self.activate_parked_orders()?;
+                    }
                     self.record_trade_price(transaction.price);
                     self.process_shenzhen_trade(&transaction);
                 }
@@ -265,6 +332,14 @@ impl OrderBook {
             return Ok(());
         }
 
+        Self::book_side_for_direction(order.direction)?;
+        if self.contains_order_id(order_id) {
+            return Err(OrderBookError::DuplicateOrderId(order_id));
+        }
+        if !self.within_legacy_range(order.price) {
+            self.parked_orders.insert(order_id, order);
+            return Ok(());
+        }
         self.insert_visible_order(order)
     }
 
@@ -335,7 +410,7 @@ impl OrderBook {
     }
 
     fn reduce_order(&mut self, order_id: OrderId, matched_qty: i64) -> i64 {
-        if let Some(reduced_qty) = self.reduce_visible_order(order_id, matched_qty) {
+        if let Some(reduced_qty) = self.reduce_known_order(order_id, matched_qty) {
             return reduced_qty;
         }
 
@@ -346,7 +421,10 @@ impl OrderBook {
         0
     }
 
-    fn reduce_visible_order(&mut self, order_id: OrderId, qty: i64) -> Option<i64> {
+    fn reduce_known_order(&mut self, order_id: OrderId, qty: i64) -> Option<i64> {
+        if self.parked_orders.contains_key(&order_id) {
+            return self.reduce_parked_order(order_id, qty);
+        }
         let (side, price, remaining_qty) = self.order_hash.get(&order_id).and_then(|order| {
             Some((
                 Self::book_side_for_direction(order.direction).ok()?,
@@ -422,7 +500,7 @@ impl OrderBook {
     }
 
     fn cancel_order_volume(&mut self, order_id: OrderId, cancel_qty: i64) -> i64 {
-        if let Some(reduced_qty) = self.reduce_visible_order(order_id, cancel_qty) {
+        if let Some(reduced_qty) = self.reduce_known_order(order_id, cancel_qty) {
             return reduced_qty;
         }
 
@@ -507,7 +585,9 @@ impl OrderBook {
     }
 
     fn contains_order_id(&self, order_id: OrderId) -> bool {
-        self.order_hash.contains_key(&order_id) || self.holding_orders.contains_key(&order_id)
+        self.order_hash.contains_key(&order_id)
+            || self.holding_orders.contains_key(&order_id)
+            || self.parked_orders.contains_key(&order_id)
     }
 
     fn record_trade_price(&mut self, price: i64) {
@@ -623,7 +703,7 @@ impl OrderBook {
         matched_qty: i64,
         trade_price: i64,
     ) -> i64 {
-        if let Some(reduced_qty) = self.reduce_visible_order(order_id, matched_qty) {
+        if let Some(reduced_qty) = self.reduce_known_order(order_id, matched_qty) {
             return reduced_qty;
         }
 
@@ -729,6 +809,138 @@ impl CallAuctionResult {
 mod tests {
     use super::{OrderBook, OrderBookError};
     use crate::common::{L2Order, L2Transaction, Market, OrderDirection, OrderType};
+
+    #[test]
+    fn legacy_bond_parks_109_instead_of_showing_it_as_best_ask() {
+        let mut book = OrderBook::with_legacy_bond_reference(1_792_000).unwrap();
+        let mut order = limit_order(2966, OrderDirection::Sell, 1_090_000, 10);
+        order.market = Market::XSHE;
+        order.code = "128101.XSHE".into();
+        book.apply_order(order).unwrap();
+        assert!(
+            book.snapshot(10).asks.is_empty(),
+            "109 must be parked outside 161.28..197.12"
+        );
+    }
+
+    #[test]
+    fn parked_bonds_cancel_activate_and_keep_already_active_orders_visible() {
+        let mut book = OrderBook::with_legacy_bond_reference(1_792_000).unwrap();
+        for (id, price, qty) in [
+            (2966, 1_090_000, 10),
+            (2, 2_050_000, 30),
+            (3, 1_880_000, 10),
+        ] {
+            let mut order = limit_order(id, OrderDirection::Sell, price, qty);
+            order.market = Market::XSHE;
+            book.apply_order(order).unwrap();
+        }
+        assert_eq!(book.snapshot(10).asks.len(), 1);
+        let mut cancel = transaction(0, 2966, 4);
+        cancel.market = Market::XSHE;
+        cancel.deal_type = "4".into();
+        book.apply_transaction(cancel).unwrap();
+        assert_eq!(book.parked_orders[&2966].volume, 6);
+        let mut trade = transaction(0, 0, 1);
+        trade.market = Market::XSHE;
+        trade.deal_type = "F".into();
+        trade.price = 1_880_000;
+        book.apply_transaction(trade.clone()).unwrap();
+        assert!(!book.parked_orders.contains_key(&2));
+        assert_eq!(book.snapshot(10).asks.len(), 2);
+        trade.price = 2_500_000;
+        book.apply_transaction(trade).unwrap();
+        assert_eq!(book.snapshot(10).asks[0].price, 1_880_000);
+        assert!(book.cancel_order(2966));
+        assert!(!book.parked_orders.contains_key(&2966));
+        assert!(OrderBook::with_legacy_bond_reference(0).is_err());
+        assert!(super::legacy_bond_day("2022-01-12"));
+        assert!(!super::legacy_bond_day("2022-08-01"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires cquote; reads full 128101 day and writes a separate corrected sample"]
+    async fn cquote_128101_20220112_no_persistent_109_ask() {
+        use crate::config::AppConfig;
+        use crate::db::{
+            dbpool::DbPool,
+            queries::{
+                bond_reference_query::query_previous_closes,
+                sz_order_query::{SZOrderByRangeQuery, query_sz_orders_by_range},
+                transaction_query::{TransactionByRangeQuery, query_transactions_by_range},
+            },
+        };
+        use crate::replay::ReplayEvent;
+        use crate::snapshot_exporter::SnapshotParquetExporter;
+        let config = AppConfig::load().unwrap();
+        let codes = ["128101.XSHE"];
+        let refs = query_previous_closes(&config.db, "2022-01-12", &[codes[0].into()])
+            .await
+            .unwrap();
+        assert_eq!(refs[codes[0]], 1_792_000);
+        let pool = DbPool::new(&config.db).unwrap();
+        let orders = query_sz_orders_by_range(
+            &pool,
+            &SZOrderByRangeQuery::new("2022-01-12", 2031, 0, i64::MAX, &config.db.tables.sz_order)
+                .with_codes(codes),
+        )
+        .await
+        .unwrap();
+        let trades = query_transactions_by_range(
+            &pool,
+            &TransactionByRangeQuery::new(
+                "2022-01-12",
+                2031,
+                0,
+                i64::MAX,
+                &config.db.tables.transaction,
+            )
+            .with_codes(codes),
+        )
+        .await
+        .unwrap();
+        let mut events = orders
+            .into_iter()
+            .map(ReplayEvent::Order)
+            .chain(trades.into_iter().map(ReplayEvent::Transaction))
+            .collect::<Vec<_>>();
+        events.sort_by_key(ReplayEvent::message_number);
+        let mut book = OrderBook::with_legacy_bond_reference(refs[codes[0]]).unwrap();
+        let mut exporter = SnapshotParquetExporter::new("data/exports/cb202201_corrected");
+        exporter.start_code_day("2022-01-12", codes[0]).unwrap();
+        let mut morning_rows = 0;
+        let mut morning_109 = 0;
+        let mut crossed_since = None;
+        for event in events {
+            let ts = event.timestamp_ms();
+            match event {
+                ReplayEvent::Order(order) => book.apply_order(order).unwrap(),
+                ReplayEvent::Transaction(trade) => book.apply_transaction(trade).unwrap(),
+            }
+            let snapshot = book.snapshot(10);
+            let local = (ts + 28_800_000).rem_euclid(86_400_000);
+            if (34_200_000..41_400_000).contains(&local) {
+                morning_rows += 1;
+                if snapshot
+                    .bids
+                    .first()
+                    .zip(snapshot.asks.first())
+                    .is_some_and(|(b, a)| b.price > a.price)
+                {
+                    let start = *crossed_since.get_or_insert(ts);
+                    assert_eq!(ts, start, "crossed book persists across market timestamps");
+                } else {
+                    crossed_since = None;
+                }
+                morning_109 +=
+                    usize::from(snapshot.asks.first().is_some_and(|a| a.price == 1_090_000));
+            }
+            exporter.write_snapshot(ts, codes[0], &snapshot).unwrap();
+        }
+        exporter.close().unwrap();
+        assert_eq!(morning_rows, 156_632);
+        assert_eq!(morning_109, 0);
+    }
 
     fn limit_order(order_id: i64, direction: OrderDirection, price: i64, volume: i64) -> L2Order {
         L2Order {

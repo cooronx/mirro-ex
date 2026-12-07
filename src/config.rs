@@ -41,6 +41,8 @@ pub enum DbSource {
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct DbTableConfig {
+    #[serde(default)]
+    pub l1_snapshot: Option<String>,
     pub sh_order: String,
     pub sz_order: String,
     pub transaction: String,
