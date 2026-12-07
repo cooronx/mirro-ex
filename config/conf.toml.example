@@ -33,6 +33,8 @@ tick_interval_ms = 5
 snapshot_depth = 10
 # 是否导出 snapshot parquet
 write_snapshot_parquet = true
+# 每条事件后导出完整挂单簿（含集合竞价），不使用 UI 的虚拟撮合价快照
+snapshot_parquet_raw_book = false
 # snapshot parquet 输出目录，每个交易日、每个标的一个文件
 snapshot_parquet_dir = "data/order_book_snapshot"
 # 每次从数据库拉取多少条事件，越小越省内存，但查询次数会更多

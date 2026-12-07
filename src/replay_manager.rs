@@ -75,6 +75,7 @@ pub struct ReplayEngineConfigView {
     pub batch_size: i64,
     pub snapshot_depth: usize,
     pub write_snapshot_parquet: bool,
+    pub snapshot_parquet_raw_book: bool,
     pub snapshot_parquet_dir: String,
 }
 
@@ -87,6 +88,7 @@ impl From<&ReplayConfig> for ReplayEngineConfigView {
             batch_size: config.batch_size,
             snapshot_depth: config.snapshot_depth,
             write_snapshot_parquet: config.write_snapshot_parquet,
+            snapshot_parquet_raw_book: config.snapshot_parquet_raw_book,
             snapshot_parquet_dir: config.snapshot_parquet_dir.clone(),
         }
     }

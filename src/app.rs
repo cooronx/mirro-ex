@@ -34,6 +34,7 @@ impl OrderBookSnapshotHandler {
         tracked_codes: Option<HashSet<String>>,
         snapshot_depth: usize,
         write_snapshot_parquet: bool,
+        snapshot_parquet_raw_book: bool,
         snapshot_parquet_dir: String,
         trading_store: TradingStore,
         market_state: MarketState,
@@ -45,6 +46,7 @@ impl OrderBookSnapshotHandler {
                 tracked_codes,
                 snapshot_depth,
                 write_snapshot_parquet,
+                snapshot_parquet_raw_book,
                 snapshot_parquet_dir,
                 Some(trading_store),
             )?,
@@ -289,6 +291,7 @@ async fn run_internal(
         )
     };
     let snapshot_depth = config.replay.snapshot_depth;
+    let snapshot_parquet_raw_book = config.replay.snapshot_parquet_raw_book;
     let orderbook_workers = config.replay.orderbook_workers;
     let controller = ReplayController::new(config.db, config.replay, task_config);
     let mut handler = OrderBookSnapshotHandler::new(
@@ -296,6 +299,7 @@ async fn run_internal(
         tracked_codes,
         snapshot_depth,
         write_snapshot_parquet,
+        snapshot_parquet_raw_book,
         parquet_output_dir,
         trading_store,
         market_state,

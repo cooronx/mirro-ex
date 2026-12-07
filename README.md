@@ -144,6 +144,15 @@ cquote 默认从 `L1_report_distributed` 读取前收盘价；可通过 `[db.tab
 指定兼容表。缺失前收盘价时回放报错，不会退回无价格范围的合成。
 本次历史规则适配不覆盖上市首日发行价规则，也不能替代 2022-08-01 起的新规则实现。
 
+严格逐事件导出挂单簿时，设置 `[replay] write_snapshot_parquet = true`、
+`snapshot_parquet_raw_book = true`、`snapshot_depth = 10`。
+此时每条委托、成交或撤单处理后导出一行十档盘口，集合竞价也保留挂单簿；
+不足十档的位置为 null，同一毫秒内的多条事件保留多行。`ts` 为 Unix 毫秒时间戳，
+价格为元，数量沿用数据源单位。委托先到、对应成交随后到的事件中间态可能短暂交叉，
+不能将每一行等同于稳定的交易所快照。输出文件为 `<snapshot_parquet_dir>/<交易日>/<标的>.parquet`。
+若要包含全天原始事件，可将回放时间设为 `00:00:00.000` 至 `23:59:59.999`，关闭跳过盘中休息。
+默认 `snapshot_parquet_raw_book = false` 沿用展示快照口径。
+
 ### 下载样例数据
 
 Mirro-Ex 的可运行样例数据放在 Hugging Face 数据集 [cooronxon/AShareTickData](https://huggingface.co/datasets/cooronxon/AShareTickData/tree/main)。

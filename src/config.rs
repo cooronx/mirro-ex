@@ -70,6 +70,8 @@ pub struct ReplayConfig {
     pub snapshot_depth: usize,
     #[serde(default = "default_write_snapshot_parquet")]
     pub write_snapshot_parquet: bool,
+    #[serde(default)]
+    pub snapshot_parquet_raw_book: bool,
     #[serde(default = "default_snapshot_parquet_dir")]
     pub snapshot_parquet_dir: String,
 }

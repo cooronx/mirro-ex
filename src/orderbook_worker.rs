@@ -119,6 +119,7 @@ struct WorkerState {
     worker_id: usize,
     snapshot_depth: usize,
     write_snapshot_parquet: bool,
+    snapshot_parquet_raw_book: bool,
     snapshot_parquet_dir: PathBuf,
     trading_store: Option<TradingStore>,
     current_day: Option<String>,
@@ -188,6 +189,12 @@ impl WorkerState {
             match event {
                 ReplayEvent::Order(order) => {
                     if !should_track_order(&order) {
+                        if self.write_snapshot_parquet && self.snapshot_parquet_raw_book {
+                            bail!(
+                                "cannot export raw book for unsupported order type: {:?}",
+                                order.order_type
+                            );
+                        }
                         return Ok((perf, None));
                     }
                     let order_context = format!(
@@ -217,12 +224,26 @@ impl WorkerState {
             state.book.has_unsettled_holdings()
         };
 
+        if self.write_snapshot_parquet && self.snapshot_parquet_raw_book {
+            let start = Instant::now();
+            let snapshot = self
+                .codes
+                .get_mut(&code)
+                .expect("code state exists")
+                .book
+                .snapshot(self.snapshot_depth);
+            self.record_snapshot(&code, timestamp_ms, &snapshot)?;
+            perf.record_snapshot_elapsed_ms += start.elapsed().as_millis();
+        }
+
         let snapshot = if !has_unsettled_holdings {
             let start = Instant::now();
             let snapshot = self.current_snapshot(&code, timestamp_ms, is_call_auction)?;
             perf.snapshot_elapsed_ms += start.elapsed().as_millis();
             let start = Instant::now();
-            self.record_snapshot(&code, timestamp_ms, &snapshot)?;
+            if !self.snapshot_parquet_raw_book {
+                self.record_snapshot(&code, timestamp_ms, &snapshot)?;
+            }
             perf.record_snapshot_elapsed_ms += start.elapsed().as_millis();
             let start = Instant::now();
             perf.market_queue_elapsed_ms += start.elapsed().as_millis();
@@ -433,7 +454,9 @@ impl WorkerState {
                 if let Some(timestamp_ms) = timestamp_ms {
                     let is_call_auction = is_call_auction_time(timestamp_ms);
                     let snapshot = self.current_snapshot(&code, timestamp_ms, is_call_auction)?;
-                    self.record_snapshot(&code, timestamp_ms, &snapshot)?;
+                    if !self.snapshot_parquet_raw_book {
+                        self.record_snapshot(&code, timestamp_ms, &snapshot)?;
+                    }
                     self.initialize_simulated_orders(&code, timestamp_ms)?;
                     let last_price = self
                         .codes
@@ -476,6 +499,7 @@ impl OrderBookWorkerPool {
         tracked_codes: Option<HashSet<String>>,
         snapshot_depth: usize,
         write_snapshot_parquet: bool,
+        snapshot_parquet_raw_book: bool,
         snapshot_parquet_dir: impl Into<PathBuf>,
         trading_store: Option<TradingStore>,
     ) -> Result<Self> {
@@ -491,6 +515,7 @@ impl OrderBookWorkerPool {
                 worker_id,
                 snapshot_depth,
                 write_snapshot_parquet,
+                snapshot_parquet_raw_book,
                 snapshot_parquet_dir: snapshot_parquet_dir.clone(),
                 trading_store: trading_store.clone(),
                 current_day: None,
@@ -815,6 +840,7 @@ mod tests {
             worker_id: 0,
             snapshot_depth: 10,
             write_snapshot_parquet: false,
+            snapshot_parquet_raw_book: false,
             snapshot_parquet_dir: PathBuf::new(),
             trading_store: None,
             current_day: Some("2026-05-12".to_string()),
@@ -859,5 +885,88 @@ mod tests {
         assert_eq!(snapshots[0].timestamp_ms, 1_100);
         assert_eq!(snapshots[0].snapshot.bids[0].price, 101_000);
         assert_eq!(snapshots[0].snapshot.bids[0].total_qty, 3);
+    }
+
+    #[test]
+    fn raw_parquet_keeps_auction_book_and_every_event_without_extra_close_row() {
+        use arrow_array::Float64Array;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let output = std::env::temp_dir().join(format!("mirro-raw-book-{}", std::process::id()));
+        let mut state = WorkerState {
+            worker_id: 0,
+            snapshot_depth: 10,
+            write_snapshot_parquet: true,
+            snapshot_parquet_raw_book: true,
+            snapshot_parquet_dir: output.clone(),
+            trading_store: None,
+            current_day: Some("2022-01-04".into()),
+            codes: HashMap::new(),
+            previous_closes: HashMap::new(),
+        };
+        state
+            .previous_closes
+            .insert("128091.XSHE".into(), 1_000_000);
+        let timestamp_ms = chrono::DateTime::parse_from_rfc3339("2022-01-04T09:15:00+08:00")
+            .unwrap()
+            .timestamp_millis();
+        let mut events = Vec::new();
+        for (sequence, price, order_type) in [
+            (1, 1_000_000, OrderType::Limit),
+            (2, 990_000, OrderType::Limit),
+            (3, 0, OrderType::Market),
+        ] {
+            events.push(SequencedReplayEvent::new(
+                sequence,
+                ReplayEvent::Order(L2Order {
+                    market: Market::XSHE,
+                    channel: 1,
+                    message_number: sequence as i64,
+                    code: "128091.XSHE".into(),
+                    price,
+                    volume: 7,
+                    direction: OrderDirection::Buy,
+                    order_type,
+                    timestamp_ms,
+                    order_number: 0,
+                }),
+            ));
+        }
+        events.push(SequencedReplayEvent::new(
+            4,
+            ReplayEvent::Transaction(L2Transaction {
+                market: Market::XSHE,
+                channel: 1,
+                message_number: 4,
+                code: "128091.XSHE".into(),
+                timestamp_ms,
+                price: 1_010_000,
+                volume: 4,
+                buy_number: 3,
+                sell_number: 0,
+                deal_type: "F".into(),
+            }),
+        ));
+        state.process_events(events).unwrap();
+        state.close_day().unwrap();
+
+        let file = std::fs::File::open(output.join("2022-01-04/128091.XSHE.parquet")).unwrap();
+        let mut reader = ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap()
+            .build()
+            .unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 4);
+        let bids = batch
+            .column_by_name("bid2_price")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(bids.value(1), 99.0);
+        assert_eq!(bids.value(2), 99.0);
+        assert_eq!(bids.value(3), 99.0);
+        assert!(reader.next().is_none());
+        std::fs::remove_dir_all(output).unwrap();
     }
 }
