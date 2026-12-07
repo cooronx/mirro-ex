@@ -19,6 +19,8 @@ pub struct AppConfig {
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct DbConfig {
+    #[serde(default)]
+    pub source: DbSource,
     pub url: String,
     pub user: String,
     pub password: String,
@@ -27,6 +29,14 @@ pub struct DbConfig {
     pub tables: DbTableConfig,
     #[serde(default)]
     pub schema: DbSchemaConfig,
+}
+
+#[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DbSource {
+    #[default]
+    Local,
+    Cquote,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -39,6 +49,7 @@ pub struct DbTableConfig {
 #[derive(Debug, Deserialize, Clone)]
 #[serde(default)]
 pub struct DbSchemaConfig {
+    pub initialize_market_schema: bool,
     pub market_schema_path: String,
     pub trading_db_path: String,
     pub trading_schema_path: String,
@@ -187,9 +198,44 @@ impl Default for WebConfig {
 impl Default for DbSchemaConfig {
     fn default() -> Self {
         Self {
+            initialize_market_schema: true,
             market_schema_path: default_market_schema_path(),
             trading_db_path: default_trading_db_path(),
             trading_schema_path: default_trading_schema_path(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppConfig, DbSource};
+
+    #[test]
+    fn accepts_cquote_and_preserves_old_config_defaults() {
+        let example = include_str!("../config/conf.toml.example");
+        let old_config = example
+            .replace("source = \"local\"", "")
+            .replace("initialize_market_schema = true", "");
+        let config: AppConfig = toml::from_str(&old_config).unwrap();
+        assert_eq!(config.db.source, DbSource::Local);
+        assert!(config.db.schema.initialize_market_schema);
+
+        let config: AppConfig = toml::from_str(
+            &example
+                .replace("source = \"local\"", "source = \"cquote\"")
+                .replace(
+                    "initialize_market_schema = true",
+                    "initialize_market_schema = false",
+                ),
+        )
+        .unwrap();
+        assert_eq!(config.db.source, DbSource::Cquote);
+        assert!(!config.db.schema.initialize_market_schema);
+        assert!(
+            toml::from_str::<AppConfig>(
+                &example.replace("source = \"local\"", "source = \"typo\"")
+            )
+            .is_err()
+        );
     }
 }

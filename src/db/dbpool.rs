@@ -5,7 +5,7 @@ use clickhouse::Client;
 use thiserror::Error;
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 
-use crate::config::DbConfig;
+use crate::config::{DbConfig, DbSource};
 
 pub type Result<T> = std::result::Result<T, DbPoolError>;
 
@@ -24,6 +24,7 @@ pub enum DbPoolError {
 #[derive(Clone)]
 pub struct DbPool {
     inner: Arc<DbPoolInner>,
+    source: DbSource,
 }
 
 struct DbPoolInner {
@@ -40,7 +41,9 @@ pub struct PooledClient {
 
 impl DbPool {
     pub fn new(config: &DbConfig) -> Result<Self> {
-        Self::with_client(config.pool_size, build_client(config))
+        let mut pool = Self::with_client(config.pool_size, build_client(config))?;
+        pool.source = config.source;
+        Ok(pool)
     }
 
     pub fn with_client(size: usize, template: Client) -> Result<Self> {
@@ -54,6 +57,7 @@ impl DbPool {
         }
 
         Ok(Self {
+            source: DbSource::Local,
             inner: Arc::new(DbPoolInner {
                 clients: Mutex::new(clients),
                 permits: Arc::new(Semaphore::new(size)),
@@ -90,6 +94,10 @@ impl DbPool {
 
     pub fn size(&self) -> usize {
         self.inner.size
+    }
+
+    pub fn source(&self) -> DbSource {
+        self.source
     }
 
     pub fn available(&self) -> usize {

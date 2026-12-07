@@ -369,6 +369,7 @@ mod tests {
 
     fn test_pool() -> crate::db::dbpool::DbPool {
         let config = DbConfig {
+            source: crate::config::DbSource::Local,
             url: "http://127.0.0.1:8123".to_string(),
             user: "user".to_string(),
             password: "password".to_string(),

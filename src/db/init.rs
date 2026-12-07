@@ -11,7 +11,9 @@ use crate::config::DbConfig;
 use super::dbpool::build_client;
 
 pub async fn initialize(config: &DbConfig) -> Result<()> {
-    initialize_market_schema(config).await?;
+    if config.schema.initialize_market_schema && config.source == crate::config::DbSource::Local {
+        initialize_market_schema(config).await?;
+    }
     initialize_trading_schema(config)?;
     Ok(())
 }
@@ -92,4 +94,24 @@ fn split_sql_statements(raw: &str) -> Vec<&str> {
         .map(str::trim)
         .filter(|statement| !statement.is_empty())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::config::{AppConfig, DbSource};
+
+    #[tokio::test]
+    async fn skips_remote_schema_and_still_initializes_trading() {
+        let mut config: AppConfig =
+            toml::from_str(include_str!("../../config/conf.toml.example")).unwrap();
+        config.db.url = "http://127.0.0.1:0".into();
+        config.db.schema.market_schema_path = "missing-market-schema.sql".into();
+        config.db.schema.trading_db_path = ":memory:".into();
+        config.db.source = DbSource::Cquote;
+        super::initialize(&config.db).await.unwrap();
+
+        config.db.source = DbSource::Local;
+        config.db.schema.initialize_market_schema = false;
+        super::initialize(&config.db).await.unwrap();
+    }
 }

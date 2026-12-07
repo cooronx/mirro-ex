@@ -96,6 +96,44 @@ cp config/conf.toml.example config/conf.toml
 - `[replay]`：worker 数、批大小、盘口深度和 snapshot parquet 输出目录。
 - `[web]`：后端监听地址和端口，默认是 `127.0.0.1:5800`。
 
+### 直接读取 cquote（无需复制数据）
+
+在 `config/conf.toml` 中配置 ClickHouse HTTP 地址和只读账号，并修改以下配置：
+
+```toml
+[db]
+source = "cquote"
+url = "http://<ClickHouse主机>:<HTTP端口>"
+user = "<只读账号>"
+password = "<密码>"
+database = "cquote"
+pool_size = 5
+
+[db.tables]
+sh_order = "L2_shorder_distributed"
+sz_order = "L2_order_distributed"
+transaction = "L2_transaction_distributed"
+```
+
+表名可以按实际数据源调整（例如使用 `_rt_distributed` 表）。程序在查询时适配沪深委托与成交字段，
+将筛选代码 `600410.XSHG` / `000651.XSHE` 转成原始的 `SH600410` / `SZ000651`，
+读出后统一恢复为 `.XSHG` / `.XSHE` 格式。回放界面继续使用统一代码格式。
+价格仍按 `10000` 倍整数处理，数量转换为整数股。
+
+`cquote` 模式自动跳过 ClickHouse 建表，仅执行行情读取；本地 SQLite 模拟交易库仍正常初始化。
+`local` 模式保持原有行为，也可通过 `[db.schema] initialize_market_schema = false` 跳过行情建表。
+其他配置沿用示例文件；无需运行行情迁移或导入脚本。若不需要导出盘口 Parquet，
+将 `[replay] write_snapshot_parquet` 设为 `false`。
+
+配置完成后，可运行只读连通性测试，验证三类数据的范围查询、批量读取和代码转换：
+
+```bash
+cargo test reads_cquote_orders_and_transactions -- --ignored
+```
+
+测试默认读取 `2026-05-12` 的 `600410.XSHG`、`000651.XSHE` 在 09:30–09:31 的数据；
+可用环境变量 `CQUOTE_TEST_DAY=YYYY-MM-DD` 指定这两个标的均有数据的交易日。
+
 ### 下载样例数据
 
 Mirro-Ex 的可运行样例数据放在 Hugging Face 数据集 [cooronxon/AShareTickData](https://huggingface.co/datasets/cooronxon/AShareTickData/tree/main)。

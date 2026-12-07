@@ -3,11 +3,13 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::common::{L2Transaction, Market};
+use crate::config::DbSource;
 use crate::db::dbpool::{DbPool, DbPoolError};
 
 pub use super::order_query_common::ChannelMessageRange;
 use super::order_query_common::{
-    RawOrderMessageRange, build_message_range, validate_message_range, validate_time_range,
+    RawOrderMessageRange, build_message_range, display_code, source_code, validate_message_range,
+    validate_time_range,
 };
 
 pub type Result<T> = std::result::Result<T, TransactionQueryError>;
@@ -152,16 +154,20 @@ pub async fn query_transaction_message_ranges(
     query.validate()?;
 
     let client = pool.get_one().await?;
-    let mut sql = String::from(
+    let (channel, sequence, time) = match pool.source() {
+        DbSource::Local => ("channel", "message_number", "time"),
+        DbSource::Cquote => ("channel_id", "transaction_number", "deal_time"),
+    };
+    let mut sql = format!(
         r#"
         SELECT
-            MIN(message_number) AS min_seq,
-            MAX(message_number) AS max_seq,
-            channel
+            MIN({sequence}) AS min_seq,
+            MAX({sequence}) AS max_seq,
+            {channel} AS channel
         FROM ?
         WHERE EventDate = toDate(?)
-          AND time >= fromUnixTimestamp64Milli(?)
-          AND time < fromUnixTimestamp64Milli(?)
+          AND {time} >= fromUnixTimestamp64Milli(?)
+          AND {time} < fromUnixTimestamp64Milli(?)
     "#,
     );
 
@@ -186,7 +192,7 @@ pub async fn query_transaction_message_ranges(
         .bind(query.end_time_ms);
 
     for code in &query.codes {
-        db_query = db_query.bind(code);
+        db_query = db_query.bind(source_code(pool.source(), code));
     }
 
     let rows = db_query
@@ -225,23 +231,43 @@ pub async fn query_transactions_by_range(
     query.validate()?;
 
     let client = pool.get_one().await?;
-    let mut sql = String::from(
+    let (channel, sequence, time, price, volume, buy, sell) = match pool.source() {
+        DbSource::Local => (
+            "channel",
+            "message_number",
+            "time",
+            "price",
+            "volume",
+            "buy_number",
+            "sell_number",
+        ),
+        DbSource::Cquote => (
+            "channel_id",
+            "transaction_number",
+            "deal_time",
+            "deal_price",
+            "deal_volume",
+            "buy_syh",
+            "sell_syh",
+        ),
+    };
+    let mut sql = format!(
         r#"
         SELECT
-            channel,
-            message_number,
+            {channel} AS channel,
+            {sequence} AS message_number,
             code,
-            toUnixTimestamp64Milli(time) AS timestamp_ms,
-            toInt64(price * 10000) AS price,
-            toInt64(volume) AS volume,
-            buy_number,
-            sell_number,
+            toUnixTimestamp64Milli({time}) AS timestamp_ms,
+            toInt64({price} * 10000) AS price,
+            toInt64({volume}) AS volume,
+            {buy} AS buy_number,
+            {sell} AS sell_number,
             toString(deal_type) AS deal_type
         FROM ?
         WHERE EventDate = toDate(?)
-          AND message_number >= ?
-          AND message_number < ?
-          AND channel = ?
+          AND {sequence} >= ?
+          AND {sequence} < ?
+          AND {channel} = ?
     "#,
     );
 
@@ -256,7 +282,8 @@ pub async fn query_transactions_by_range(
         sql.push(')');
     }
 
-    sql.push_str(" ORDER BY message_number");
+    sql.push_str(" ORDER BY ");
+    sql.push_str(sequence);
 
     let mut db_query = client
         .query(&sql)
@@ -267,7 +294,7 @@ pub async fn query_transactions_by_range(
         .bind(query.channel);
 
     for code in &query.codes {
-        db_query = db_query.bind(code);
+        db_query = db_query.bind(source_code(pool.source(), code));
     }
 
     let rows = db_query
@@ -275,7 +302,13 @@ pub async fn query_transactions_by_range(
         .await
         .map_err(TransactionQueryError::Query)?;
 
-    Ok(rows.into_iter().map(L2Transaction::from).collect())
+    Ok(rows
+        .into_iter()
+        .map(|mut row| {
+            row.code = display_code(pool.source(), row.code);
+            L2Transaction::from(row)
+        })
+        .collect())
 }
 
 #[derive(Debug, Row, Deserialize)]

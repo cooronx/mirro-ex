@@ -3,11 +3,13 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::common::{L2Order, Market, OrderDirection, OrderType};
+use crate::config::DbSource;
 use crate::db::dbpool::{DbPool, DbPoolError};
 
 pub use super::order_query_common::ChannelMessageRange;
 use super::order_query_common::{
-    RawOrderMessageRange, build_message_range, validate_message_range, validate_time_range,
+    RawOrderMessageRange, build_message_range, display_code, source_code, validate_message_range,
+    validate_time_range,
 };
 
 pub type Result<T> = std::result::Result<T, SHOrderQueryError>;
@@ -152,6 +154,7 @@ pub async fn query_sh_order_message_ranges(
     query.validate()?;
 
     let client = pool.get_one().await?;
+
     let mut sql = String::from(
         r#"
         SELECT
@@ -186,7 +189,7 @@ pub async fn query_sh_order_message_ranges(
         .bind(query.end_time_ms);
 
     for code in &query.codes {
-        db_query = db_query.bind(code);
+        db_query = db_query.bind(source_code(pool.source(), code));
     }
 
     let rows = db_query
@@ -224,7 +227,12 @@ pub async fn query_sh_orders_by_range(
     query.validate()?;
 
     let client = pool.get_one().await?;
-    let mut sql = String::from(
+    let direction = if pool.source() == DbSource::Cquote {
+        "bs_flag"
+    } else {
+        "direction"
+    };
+    let mut sql = format!(
         r#"
         SELECT
             channel,
@@ -233,7 +241,7 @@ pub async fn query_sh_orders_by_range(
             toUnixTimestamp64Milli(time) AS timestamp_ms,
             toInt64(price * 10000) AS price,
             toInt64(volume) AS volume,
-            direction,
+            {direction} AS direction,
             order_type,
             order_number
         FROM ?
@@ -266,7 +274,7 @@ pub async fn query_sh_orders_by_range(
         .bind(query.channel);
 
     for code in &query.codes {
-        db_query = db_query.bind(code);
+        db_query = db_query.bind(source_code(pool.source(), code));
     }
 
     let rows = db_query
@@ -274,7 +282,13 @@ pub async fn query_sh_orders_by_range(
         .await
         .map_err(SHOrderQueryError::Query)?;
 
-    Ok(rows.into_iter().map(L2Order::from).collect())
+    Ok(rows
+        .into_iter()
+        .map(|mut row| {
+            row.code = display_code(pool.source(), row.code);
+            L2Order::from(row)
+        })
+        .collect())
 }
 
 #[derive(Debug, Row, Deserialize)]
